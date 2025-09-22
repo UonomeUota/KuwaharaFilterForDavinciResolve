@@ -1,0 +1,219 @@
+FuRegisterClass("KuwaharaFilter", CT_Tool, {
+    REGS_Category = "Stylize",
+    REGS_OpIconString = "Kuw",
+    REGS_OpDescription = "Kuwahara Filter - Fast Version",
+    REG_Version = 2.0,
+})
+
+function Create()
+    InImage = self:AddInput("Input", "Input", {
+        LINKID_DataType = "Image",
+        LINK_Main = 1,
+    })
+    
+    InRadius = self:AddInput("Radius", "Radius", {
+        LINKID_DataType = "Number",
+        INPID_InputControl = "SliderControl",
+        INP_Default = 2,
+        INP_Integer = true,
+        INP_MinScale = 1,
+        INP_MaxScale = 5,
+    })
+    
+    InStrength = self:AddInput("Strength", "Strength", {
+        LINKID_DataType = "Number",
+        INPID_InputControl = "SliderControl",
+        INP_Default = 1.0,
+        INP_MinScale = 0.0,
+        INP_MaxScale = 1.0,
+    })
+    
+    InQuality = self:AddInput("Quality", "Quality", {
+        LINKID_DataType = "Number",
+        INPID_InputControl = "ComboControl",
+        INP_Default = 1.0,
+        INP_Integer = true,
+        { CCS_AddString = "Fast (2x2)", },
+        { CCS_AddString = "Normal (3x3)", },
+        { CCS_AddString = "High (4x4)", },
+    })
+    
+    OutImage = self:AddOutput("Output", "Output", {
+        LINKID_DataType = "Image",
+        LINK_Main = 1,
+    })
+end
+
+function Process(req)
+    local img = InImage:GetValue(req)
+    if not img then
+        return
+    end
+    
+    local radius = InRadius:GetValue(req).Value
+    local strength = InStrength:GetValue(req).Value
+    local quality = InQuality:GetValue(req).Value
+    
+    -- Create output with exact same properties
+    local out = Image {
+        IMG_Document = self.Comp,
+        { IMG_Channel = "Red", },
+        { IMG_Channel = "Green", },
+        { IMG_Channel = "Blue", },
+        { IMG_Channel = "Alpha", },
+        IMG_Width = img.Width,
+        IMG_Height = img.Height,
+        IMG_XScale = img.XScale,
+        IMG_YScale = img.YScale,
+        IMG_Quality = img.Quality,
+        IMG_MotionBlurQuality = img.MotionBlurQuality,
+    }
+    
+    -- Skip processing if strength is 0
+    if strength == 0 then
+        out:Copy(img)
+    else
+        ProcessFastKuwahara(img, out, radius, strength, quality)
+    end
+    
+    OutImage:Set(req, out)
+end
+
+function ProcessFastKuwahara(src, dst, radius, strength, quality)
+    local w = src.Width
+    local h = src.Height
+    local p1 = Pixel()
+    local p2 = Pixel()
+    
+    -- Determine sampling pattern based on quality
+    local sampleSize = quality + 1  -- 2, 3, or 4
+    local step = math.max(1, math.floor(radius / sampleSize))
+    
+    -- Pre-calculate region boundaries to avoid repeated calculations
+    local regions = {}
+    local halfRadius = math.floor(radius / 2)
+    
+    if quality == 0 then -- Fast - simple 2x2
+        regions = {
+            {-halfRadius, -halfRadius, 0, 0, step},
+            {1, -halfRadius, halfRadius, 0, step},
+            {-halfRadius, 1, 0, halfRadius, step},
+            {1, 1, halfRadius, halfRadius, step}
+        }
+    else -- Normal/High - overlapping regions
+        regions = {
+            {-radius, -radius, 0, 0, step},
+            {0, -radius, radius, 0, step},
+            {-radius, 0, 0, radius, step},
+            {0, 0, radius, radius, step}
+        }
+    end
+    
+    -- Process with reduced sampling for speed
+    local yStep = 1
+    local xStep = 1
+    
+    -- Adaptive sampling based on image size
+    if w * h > 2073600 then -- > 1920x1080
+        yStep = 2
+        xStep = 2
+    end
+    
+    for y = 0, h-1, yStep do
+        for x = 0, w-1, xStep do
+            src:GetPixel(x, y, p1)
+            local origR, origG, origB, origA = p1.R, p1.G, p1.B, p1.A
+            
+            local bestR, bestG, bestB = origR, origG, origB
+            local minVar = math.huge
+            
+            -- Fast region analysis
+            for i = 1, #regions do
+                local r = regions[i]
+                local samples = FastSampleRegion(src, x, y, w, h, r, p2)
+                
+                if samples.count > 0 then
+                    local variance = samples.varR + samples.varG + samples.varB
+                    
+                    if variance < minVar then
+                        minVar = variance
+                        bestR = samples.meanR
+                        bestG = samples.meanG
+                        bestB = samples.meanB
+                    end
+                end
+            end
+            
+            -- Blend with original based on strength
+            local finalR = origR + (bestR - origR) * strength
+            local finalG = origG + (bestG - origG) * strength
+            local finalB = origB + (bestB - origB) * strength
+            
+            p1.R = finalR
+            p1.G = finalG
+            p1.B = finalB
+            p1.A = origA
+            
+            -- Set pixel and fill gaps if using step > 1
+            for yy = y, math.min(y + yStep - 1, h - 1) do
+                for xx = x, math.min(x + xStep - 1, w - 1) do
+                    dst:SetPixel(xx, yy, p1)
+                end
+            end
+        end
+    end
+end
+
+function FastSampleRegion(src, x, y, w, h, region, pixel)
+    local x1, y1, x2, y2, step = region[1], region[2], region[3], region[4], region[5]
+    
+    local sumR, sumG, sumB = 0, 0, 0
+    local sumR2, sumG2, sumB2 = 0, 0, 0
+    local count = 0
+    local maxSamples = 16  -- Limit samples for speed
+    
+    for dy = y1, y2, step do
+        if count >= maxSamples then break end
+        for dx = x1, x2, step do
+            if count >= maxSamples then break end
+            
+            local px = math.max(0, math.min(w-1, x + dx))
+            local py = math.max(0, math.min(h-1, y + dy))
+            
+            src:GetPixel(px, py, pixel)
+            local r, g, b = pixel.R, pixel.G, pixel.B
+            
+            sumR = sumR + r
+            sumG = sumG + g
+            sumB = sumB + b
+            
+            sumR2 = sumR2 + r * r
+            sumG2 = sumG2 + g * g
+            sumB2 = sumB2 + b * b
+            
+            count = count + 1
+        end
+    end
+    
+    if count == 0 then
+        return { count = 0 }
+    end
+    
+    local meanR = sumR / count
+    local meanG = sumG / count
+    local meanB = sumB / count
+    
+    local varR = math.max(0, (sumR2 / count) - (meanR * meanR))
+    local varG = math.max(0, (sumG2 / count) - (meanG * meanG))
+    local varB = math.max(0, (sumB2 / count) - (meanB * meanB))
+    
+    return {
+        count = count,
+        meanR = meanR,
+        meanG = meanG,
+        meanB = meanB,
+        varR = varR,
+        varG = varG,
+        varB = varB
+    }
+end
